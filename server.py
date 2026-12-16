@@ -1,153 +1,161 @@
-from fastapi import FastAPI, APIRouter, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-import google.generativeai as genai
-import os, uuid, logging
-from datetime import datetime, timezone
+import logging
+import os
+import uuid
 from pathlib import Path
 
-
+import google.generativeai as genai
 from dotenv import load_dotenv
+from fastapi import APIRouter, FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
+
 load_dotenv()
 
-genai.configure(api_key=get_secret("GEMINI_API_KEY"))
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+)
+logger = logging.getLogger("apx_ai")
 
-for m in genai.list_models():
-    print(m.name, m.supported_generation_methods)
-
-# -----------------------------
-# Helper: read env or Render secret file
-# -----------------------------
 
 def get_secret(key: str) -> str | None:
-    """Return environment variable value or /etc/secrets/<key> if present."""
-    val = os.environ.get(key)
-    if val:
-        return val
+    """Read a secret from the environment or Render's secret-file directory."""
+    value = os.getenv(key)
+    if value:
+        return value.strip()
+
     secret_path = Path(f"/etc/secrets/{key}")
-    if secret_path.exists():
+    if secret_path.is_file():
         try:
             return secret_path.read_text(encoding="utf-8").strip()
-        except Exception:
-            logging.exception(f"Failed to read secret file for {key}")
+        except OSError:
+            logger.exception("Could not read secret file for %s", key)
+
     return None
 
 
-# -----------------------------
-# Configuration / Secrets
-# -----------------------------
-
-# Note: On Render, do NOT rely on a local .env file. Use Render environment variables or secret files.
 GEMINI_API_KEY = get_secret("GEMINI_API_KEY")
-CORS_ORIGINS = os.environ.get("CORS_ORIGINS", "*")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest")
 
-if not GEMINI_API_KEY:
-    logging.warning("GEMINI_API_KEY not set — Gemini calls will fail until you provide the key.")
-
-# Configure Gemini SDK
+# Configure the SDK once. Do not make network calls while importing the app.
 if GEMINI_API_KEY:
-    try:
-        genai.configure(api_key=GEMINI_API_KEY)
-    except Exception:
-        logging.exception("Failed to configure Google Generative AI client")
+    genai.configure(api_key=GEMINI_API_KEY)
+else:
+    logger.warning("GEMINI_API_KEY is not configured; chat requests will return 503.")
 
-# -----------------------------
-# FastAPI app + router
-# -----------------------------
-app = FastAPI()
+app = FastAPI(title="APX AI Backend", version="1.1.0")
 api_router = APIRouter(prefix="/api")
 
-# -----------------------------
-# Pydantic models
-# -----------------------------
+
 class ChatMessage(BaseModel):
-    message: str
-    conversation_id: str | None = None
+    message: str = Field(min_length=1, max_length=10000)
+    conversation_id: str | None = Field(default=None, max_length=128)
+
 
 class ChatResponse(BaseModel):
     response: str
     conversation_id: str
 
-class ContactForm(BaseModel):
-    name: str
-    email: str
-    message: str
 
-# -----------------------------
-# Chat endpoint
-# -----------------------------
+class ContactForm(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    email: str = Field(min_length=3, max_length=320)
+    message: str = Field(min_length=1, max_length=10000)
+
+
+def generate_gemini_response(message: str) -> str:
+    """Call Gemini outside the async event loop."""
+    model = genai.GenerativeModel(
+        model_name=GEMINI_MODEL,
+        system_instruction=(
+            "You are APX AI, an emergency first-aid information assistant. "
+            "For emergencies, tell the user to contact local emergency services "
+            "immediately, give concise and cautious first-aid guidance, and never "
+            "claim to dispatch help or replace a medical professional. "
+            "For ordinary greetings or general questions, respond naturally and "
+            "helpfully. Do not force every response into an emergency scenario."
+        ),
+    )
+    result = model.generate_content(message)
+    answer = getattr(result, "text", None)
+
+    if not answer or not answer.strip():
+        raise RuntimeError("The AI provider returned an empty response.")
+
+    return answer.strip()
+
+
 @api_router.post("/chat", response_model=ChatResponse)
 async def chat_endpoint(msg: ChatMessage):
-    system_prompt = (
-        "You are an emergency assistant. Give clear, step-by-step help. The user is in an emergency situation. Do not respond with anything else. Respond in 4 lines"
-    )
+    if not GEMINI_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="The AI service is not configured. Please try again later.",
+        )
 
     try:
-        model = genai.GenerativeModel("gemini-flash-latest")
+        answer = await run_in_threadpool(generate_gemini_response, msg.message)
+        return ChatResponse(
+            response=answer,
+            conversation_id=msg.conversation_id or str(uuid.uuid4()),
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Gemini chat request failed")
+        raise HTTPException(
+            status_code=502,
+            detail="The AI service could not generate a response. Please try again.",
+        )
 
-        response = model.generate_content([
-            system_prompt,
-            f"User: {msg.message}"
-        ])
 
-        ai_text = response.text.strip() if hasattr(response, "text") else "Help is on the way."
-
-        return {
-            "response": ai_text,
-            "conversation_id": msg.conversation_id or str(uuid.uuid4())
-        }
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    
-
-# -----------------------------
-# Contact endpoint
-# -----------------------------
 @api_router.post("/contact")
 async def contact(form: ContactForm):
-    try:
-        return {"success": True, "message": "Thank you! We'll get back to you soon."}
-    except Exception as e:
-        logging.exception(f"Contact form error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to submit contact form.")
+    # Contact persistence/email delivery is not implemented in this service yet.
+    logger.info("Contact form received from %s", form.email)
+    return {
+        "success": True,
+        "message": "Thank you! Your message was received.",
+    }
 
-# -----------------------------
-# Health / readiness endpoints
-# -----------------------------
+
+@app.get("/")
+async def root():
+    # Liveness only: this endpoint must not depend on an external AI provider.
+    return {"message": "APX AI Backend is running", "status": "active"}
+
+
 @app.get("/api")
 async def root_index():
     return {"message": "APX AI Backend is running", "docs": "/docs"}
 
-@app.get("/")
-async def root():
-    # lightweight Gemini check
-    if not GEMINI_API_KEY:
-        return {"message": "Gemini Check Failed: GEMINI_API_KEY not set.", "status": "error", "gemini_check": "failed"}
 
-    try:
-        model = genai.GenerativeModel("gemini-flash-latest")
-        response = model.generate_content("Reply exactly with: 'APX AI System is fully operational.'")
-        text = getattr(response, "text", None) or (response.candidates[0].get("content") if getattr(response, "candidates", None) else None)
-        return {"message": (text or "No text returned").strip(), "status": "active", "gemini_check": "success"}
-    except Exception as e:
-        logging.exception("Gemini healthcheck failed")
-        return {"message": f"Gemini Check Failed: {str(e)}", "status": "error", "gemini_check": "failed"}
+@app.get("/api/health")
+async def health():
+    return {
+        "status": "ok",
+        "ai_configured": bool(GEMINI_API_KEY),
+        "model": GEMINI_MODEL,
+    }
 
-# -----------------------------
-# CORS middleware
-# -----------------------------
+
+cors_origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=CORS_ORIGINS.split(",") if CORS_ORIGINS else ["*"],
-    allow_origin_regex=r"https://.*\.vercel\.app",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=cors_origins,
+    allow_origin_regex=r"https://.*\\.vercel\\.app",
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
-# Include API router
 app.include_router(api_router)
-
-# Logging config
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
